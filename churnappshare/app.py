@@ -17,6 +17,11 @@ def get_models():
     return core.load_models()
 
 
+@st.cache_resource
+def get_classifier():
+    return core.load_classifier()
+
+
 @st.cache_data
 def get_data():
     return core.load_data()
@@ -24,6 +29,7 @@ def get_data():
 
 try:
     preprocessor, kmeans = get_models()
+    classifier = get_classifier()
 except Exception as exc:  # versi scikit-learn berbeda adalah penyebab paling umum
     st.error(
         "Model gagal dimuat. Model disimpan dengan scikit-learn 1.7.2, jadi pasang "
@@ -38,11 +44,20 @@ profile = pd.read_csv(core.SEG_DIR / "profil_numerik_dan_churn.csv")
 modes = pd.read_csv(core.SEG_DIR / "kategori_umum_per_segmen.csv")
 metrics = pd.read_csv(core.SEG_DIR / "metrik_pemilihan_k.csv")
 
-st.title("Segmentasi Pelanggan Telco")
-st.caption("Dataset Telco Customer Churn · 3 segmen dengan K-Means")
+NO_CLASSIFIER_MSG = (
+    "Model prediksi churn belum tersedia. Jalankan `python notebook/04_classification.py` "
+    "lalu muat ulang halaman ini."
+)
 
-tab_data, tab_seg, tab_one, tab_batch = st.tabs(
-    ["Ringkasan data", "Segmen pelanggan", "Cek satu pelanggan", "Cek banyak pelanggan"]
+st.title("Segmentasi Pelanggan Telco")
+st.caption(
+    "Dataset Telco Customer Churn · segmentasi K-Means (unsupervised) "
+    "dan prediksi churn (supervised)"
+)
+
+tab_data, tab_seg, tab_one, tab_batch, tab_eval = st.tabs(
+    ["Ringkasan data", "Segmen pelanggan", "Cek satu pelanggan",
+     "Cek banyak pelanggan", "Evaluasi model"]
 )
 
 # ---------------------------------------------------------------- Ringkasan data
@@ -129,7 +144,7 @@ with tab_seg:
 
 # ---------------------------------------------------------------- Satu pelanggan
 with tab_one:
-    st.write("Isi profil pelanggan untuk melihat segmennya.")
+    st.write("Isi profil pelanggan untuk melihat segmen dan risiko churn-nya.")
     a, b, c = st.columns(3)
     with a:
         gender = st.selectbox("Gender", options["gender"])
@@ -181,7 +196,8 @@ with tab_one:
         st.metric("Tingkat churn historis segmen ini", f"{seg_churn:.1f}%")
         st.info(info["saran"])
         st.caption(
-            "Angka churn adalah rata-rata segmen, bukan prediksi untuk pelanggan ini."
+            "Angka churn segmen adalah rata-rata kelompok, bukan prediksi untuk "
+            "pelanggan ini. Prediksi per pelanggan ada di bagian bawah."
         )
     with r2:
         share = core.closeness(dist)[0]
@@ -198,10 +214,41 @@ with tab_one:
             width="stretch",
         )
 
+    # ---- Prediksi churn (model supervised)
+    st.divider()
+    st.subheader("Prediksi churn untuk pelanggan ini")
+    if classifier is None:
+        st.info(NO_CLASSIFIER_MSG)
+    else:
+        score = float(core.predict_churn(row, preprocessor, kmeans, classifier)[0])
+        level, icon = core.risk_level(score)
+        similar = core.similar_churn_rate(score, classifier)
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Skor risiko churn", f"{score * 100:.0f}%")
+        m2.metric("Tingkat risiko", f"{icon} {level}")
+        if similar is not None:
+            m3.metric(
+                "Churn aktual pada skor serupa",
+                f"{similar[0] * 100:.0f}%",
+                help=f"Dari {similar[1]:,} pelanggan data latih dengan skor di rentang yang sama.",
+            )
+        st.progress(min(max(score, 0.0), 1.0))
+
+        st.markdown("**Saran tindakan**")
+        for tip in core.retention_tips(row.iloc[0], score):
+            st.write(f"- {tip}")
+        st.caption(
+            "Model memakai class weight seimbang agar churn tidak terlewat, sehingga skornya "
+            "lebih tinggi dari peluang churn sebenarnya. Baca skor sebagai peringkat risiko, "
+            "dan lihat 'churn aktual pada skor serupa' untuk gambaran yang lebih nyata."
+        )
+
 # ---------------------------------------------------------------- Banyak pelanggan
 with tab_batch:
     st.write(
-        "Unggah CSV pelanggan untuk menentukan segmen sekaligus. Kolom yang dibutuhkan: "
+        "Unggah CSV pelanggan untuk menentukan segmen dan risiko churn sekaligus. "
+        "Kolom yang dibutuhkan: "
         + ", ".join(f"`{c}`" for c in core.required_columns(preprocessor))
         + ". Kolom `customerID` bersifat opsional."
     )
@@ -221,10 +268,75 @@ with tab_batch:
             out = df.copy()
             out["Segmen"] = labels
             out["Nama segmen"] = [core.segment_info(s)["nama"] for s in labels]
+            if classifier is not None:
+                scores = core.predict_churn(df, preprocessor, kmeans, classifier)
+                out["Skor risiko churn"] = scores.round(4)
+                out["Tingkat risiko"] = [core.risk_level(s)[0] for s in scores]
+            else:
+                st.info(NO_CLASSIFIER_MSG)
             st.write(f"{len(out):,} pelanggan diproses.")
             counts = out["Nama segmen"].value_counts().rename("Jumlah").reset_index()
             st.dataframe(counts, hide_index=True)
+            if "Tingkat risiko" in out:
+                risk_counts = out["Tingkat risiko"].value_counts().rename("Jumlah").reset_index()
+                st.dataframe(risk_counts, hide_index=True)
             st.dataframe(out, width="stretch")
             st.download_button(
                 "Unduh hasil", out.to_csv(index=False), "hasil_segmen.csv", "text/csv"
             )
+
+# ---------------------------------------------------------------- Evaluasi model
+with tab_eval:
+    st.subheader("Model 1: K-Means (unsupervised)")
+    k_used = len(profile)
+    chosen = metrics[metrics["k"] == k_used].iloc[0]
+    e1, e2, e3 = st.columns(3)
+    e1.metric("Jumlah segmen (K)", k_used)
+    e2.metric("Silhouette", f"{chosen['silhouette']:.3f}", help="Lebih tinggi lebih baik")
+    e3.metric("Davies-Bouldin", f"{chosen['davies_bouldin']:.3f}", help="Lebih rendah lebih baik")
+    st.caption(
+        "Silhouette sekitar 0,24 tergolong sedang: segmen terpisah cukup jelas tetapi tidak "
+        "tegas. Grafik pemilihan K ada di tab Segmen pelanggan."
+    )
+
+    st.subheader("Model 2: prediksi churn (supervised)")
+    cls_metrics_path = core.CLS_DIR / "metrik_klasifikasi.csv"
+    if classifier is None or not cls_metrics_path.exists():
+        st.info(NO_CLASSIFIER_MSG)
+    else:
+        cls = pd.read_csv(cls_metrics_path)
+        used = cls[(cls["model"] == classifier["name"]) & (cls["fitur"] == classifier["fitur"])].iloc[0]
+        st.success(
+            f"Model yang dipakai aplikasi: {classifier['name']} ({classifier['fitur']}), "
+            "dipilih dari ROC-AUC cross-validation pada data latih. "
+            "Angka di bawah dihitung pada data uji (20% data, tidak dipakai saat training)."
+        )
+        f1c, f2c, f3c, f4c, f5c = st.columns(5)
+        f1c.metric("Accuracy", f"{used['accuracy']:.3f}")
+        f2c.metric("Precision", f"{used['precision']:.3f}")
+        f3c.metric("Recall", f"{used['recall']:.3f}", help="Dari semua pelanggan yang benar-benar churn, berapa yang terdeteksi")
+        f4c.metric("F1-score", f"{used['f1']:.3f}")
+        f5c.metric("ROC-AUC", f"{used['roc_auc']:.3f}")
+
+        st.write("Perbandingan semua model (dengan dan tanpa fitur segmen)")
+        show = cls.drop(columns=["tn", "fp", "fn", "tp"]).round(4)
+        st.dataframe(show, hide_index=True, width="stretch")
+        st.caption(
+            "Data tidak seimbang (churn sekitar 26%), jadi Recall dan F1 kelas churn lebih "
+            "penting daripada Accuracy. Selisih skor dengan vs tanpa fitur segmen sangat kecil: "
+            "segmen berguna untuk interpretasi bisnis, bukan untuk menaikkan akurasi. "
+            "XGBoost ikut dibandingkan tetapi tidak dipakai di aplikasi."
+        )
+
+        gl, gr = st.columns(2)
+        gl.subheader("Kurva ROC")
+        if (core.CLS_DIR / "kurva_roc.png").exists():
+            gl.image(str(core.CLS_DIR / "kurva_roc.png"), width="stretch")
+        gr.subheader("Confusion matrix (data uji)")
+        if (core.CLS_DIR / "confusion_matrix_terbaik.png").exists():
+            gr.image(str(core.CLS_DIR / "confusion_matrix_terbaik.png"), width="stretch")
+
+        st.subheader("Fitur paling berpengaruh (Random Forest)")
+        if (core.CLS_DIR / "feature_importance_rf.png").exists():
+            st.image(str(core.CLS_DIR / "feature_importance_rf.png"), width=700)
+        st.caption("Feature importance menunjukkan fitur yang dipakai model, bukan bukti sebab-akibat.")
